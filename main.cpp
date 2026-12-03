@@ -33,8 +33,6 @@ unsigned int next_random(unsigned int &rng_state);
 int random_int(unsigned int &rng_state, int low, int high);
 void play_sfx(bool audio_enabled, SoundBuffer sfx_buffers[], Sound sfx_pool[],
               int sfx_count, int pool_size, int &sfx_cursor, int id, float vol);
-bool load_texture_fallback(Texture &texture, const char *primary_path,
-                           const char *secondary_path);
 void draw_text(RenderWindow &window, Text &ui_text, bool font_ready,
                const char *str, float x, float y, unsigned int char_size,
                Color color);
@@ -49,8 +47,12 @@ float draw_number(RenderWindow &window, Text &ui_text, bool font_ready,
 char tile_at(char **grid, int level_columns, int level_rows, int row, int col);
 bool is_crumbling_tile(char c);
 bool is_vine_tile(char c);
+bool is_floor_support(char c);
+bool is_electric_on(int electric_timer);
 bool tile_solid(char **grid, int level_columns, int level_rows, int row,
                 int col, int electric_timer);
+bool is_floor_tile(char **grid, int level_columns, int level_rows, int row,
+                   int col, int electric_timer);
 bool box_solid(char **grid, int level_columns, int level_rows, float x, float y,
                float w, float h, int electric_timer, int tile_size);
 void free_level(char **&grid, int &level_columns, int &level_rows,
@@ -115,6 +117,10 @@ void update_vine(float player_motion[8], int player_stats[28], char **grid,
                  bool jump_pressed, bool audio_enabled,
                  SoundBuffer sfx_buffers[], Sound sfx_pool[], int sfx_count,
                  int pool_size, int &sfx_cursor);
+int player_center_col(const float player_motion[8], const int player_stats[28],
+                      int level_columns, float tile_size_f);
+int player_center_row(const float player_motion[8], const int player_stats[28],
+                      int level_rows, float tile_size_f);
 void grab_vine(float player_motion[8], int player_stats[28], char **grid,
                int level_columns, int level_rows, int electric_timer,
                int tile_size, bool up);
@@ -163,6 +169,7 @@ void enemy_gravity(float enemy_floats[][7], int enemy_ints[][10], int i,
 void enemy_move_x(float enemy_floats[][7], int enemy_ints[][10], int i,
                   char **grid, int level_columns, int level_rows,
                   int electric_timer, int tile_size);
+int face_target(float center_x, float target_x);
 void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
                          const float enemy_type_settings[][14],
                          int enemy_type_count, char **grid, int level_columns,
@@ -729,9 +736,10 @@ int main() {
   bool save_held = false, load_held = false;
 
   while (window.isOpen()) {
-    // Frame pacing without setFramerateLimit() or sleep(), neither of which is
-    // on the allowed SFML list: spin on the Clock until one fixed tick of real
-    // time has elapsed, then take the elapsed span.  The accumulator below
+    // Frame pacing without frame-rate limiting or blocking delays, neither of
+    // which is on the allowed SFML list: spin on the Clock until one fixed
+    // tick of real time has elapsed, then take the elapsed span.  The
+    // accumulator below
     // turns that span into whole simulation ticks, so gameplay speed is tied
     // to the Clock rather than to how fast the machine renders.
     while (clock.getElapsedTime().asSeconds() < FIXED_DT) {
@@ -1382,15 +1390,6 @@ void play_sfx(bool audio_enabled, SoundBuffer sfx_buffers[], Sound sfx_pool[],
   sfx_cursor = (sfx_cursor + 1) % pool_size;
 }
 
-bool load_texture_fallback(Texture &texture, const char *primary_path,
-                           const char *secondary_path) {
-  if (primary_path != nullptr && texture.loadFromFile(primary_path))
-    return true;
-  if (secondary_path != nullptr && texture.loadFromFile(secondary_path))
-    return true;
-  return false;
-}
-
 void draw_text(RenderWindow &window, Text &ui_text, bool font_ready,
                const char *str, float x, float y, unsigned int char_size,
                Color color) {
@@ -1411,7 +1410,11 @@ void draw_text_center(RenderWindow &window, Text &ui_text, bool font_ready,
   const float GLYPH_WIDTH_RATIO = 1.0f;
   float text_width = static_cast<float>(char_count) *
                      static_cast<float>(char_size) * GLYPH_WIDTH_RATIO;
-  float centered_x = (static_cast<float>(screen_w) - text_width) / 2.0f;
+  float sw = static_cast<float>(screen_w);
+  float centered_x = (sw - text_width) / 2.0f;
+  // Never push centered text off-screen; keep it inside [0, sw - width].
+  float max_x = max_float(0.0f, sw - text_width);
+  centered_x = clamp_float(centered_x, 0.0f, max_x);
   draw_text(window, ui_text, font_ready, str, centered_x, y, char_size, color);
 }
 
@@ -1456,6 +1459,23 @@ bool is_crumbling_tile(char c) { return c == 'c' || c == 'C'; }
 
 bool is_vine_tile(char c) { return c == 'v' || c == 'V'; }
 
+bool is_floor_support(char c) {
+  const char TILE_SOLID = '#';
+  const char TILE_PLATFORM = '=';
+  const char TILE_BELT_RIGHT = '>';
+  const char TILE_BELT_LEFT = '<';
+  return c == TILE_SOLID || c == TILE_PLATFORM || c == TILE_BELT_RIGHT ||
+         c == TILE_BELT_LEFT || is_crumbling_tile(c);
+}
+
+bool is_electric_on(int electric_timer) {
+  const int ELECTRIC_CYCLE_TICKS = 60;
+  const int ELECTRIC_CYCLE_STEPS = 5;
+  const int ELECTRIC_ON_STEPS = 3;
+  return (electric_timer / ELECTRIC_CYCLE_TICKS) % ELECTRIC_CYCLE_STEPS <
+         ELECTRIC_ON_STEPS;
+}
+
 bool tile_solid(char **grid, int level_columns, int level_rows, int row,
                 int col, int electric_timer) {
   const char TILE_SOLID = '#';
@@ -1463,9 +1483,6 @@ bool tile_solid(char **grid, int level_columns, int level_rows, int row,
   const char TILE_BELT_LEFT = '<';
   const char TILE_ELECTRIC = 'Z';
   const char TILE_TRAP = 'T';
-  const int ELECTRIC_CYCLE_TICKS = 60;
-  const int ELECTRIC_CYCLE_STEPS = 5;
-  const int ELECTRIC_ON_STEPS = 3;
 
   if (col < 0 || col >= level_columns)
     return true;
@@ -1478,10 +1495,17 @@ bool tile_solid(char **grid, int level_columns, int level_rows, int row,
     return true;
   }
   if (c == TILE_ELECTRIC) {
-    return (electric_timer / ELECTRIC_CYCLE_TICKS) % ELECTRIC_CYCLE_STEPS <
-           ELECTRIC_ON_STEPS;
+    return is_electric_on(electric_timer);
   }
   return false;
+}
+
+bool is_floor_tile(char **grid, int level_columns, int level_rows, int row,
+                   int col, int electric_timer) {
+  const char TILE_PLATFORM = '=';
+  return tile_solid(grid, level_columns, level_rows, row, col,
+                    electric_timer) ||
+         tile_at(grid, level_columns, level_rows, row, col) == TILE_PLATFORM;
 }
 
 bool box_solid(char **grid, int level_columns, int level_rows, float x, float y,
@@ -1541,8 +1565,7 @@ bool open_level_file(ifstream &file, int stage) {
   if (!file.is_open()) {
     // Always name the file that failed - a silent nullptr here shows up much
     // later as an empty level with no clue where it came from.
-    cout << "Error: could not open level file: " << "saves/leaderboard.txt"
-         << "\n";
+    cout << "Error: could not open level file: " << path << "\n";
     return false;
   }
   return true;
@@ -1578,10 +1601,6 @@ char **load_level(int stage, int &level_columns, int &level_rows,
                   int *&tile_timer, int *&tile_state, int tile_size,
                   int player_stand_h) {
   const char TILE_EMPTY = '.';
-  const char TILE_SOLID = '#';
-  const char TILE_PLATFORM = '=';
-  const char TILE_BELT_RIGHT = '>';
-  const char TILE_BELT_LEFT = '<';
   const char TILE_EXIT = 'X';
   const char TILE_PLAYER_START = 'P';
 
@@ -1638,10 +1657,7 @@ char **load_level(int stage, int &level_columns, int &level_rows,
     int fallback_row = rows - 2;
     for (int r = rows - 1; r >= 1; r--) {
       char below = grid[r][fallback_col];
-      if ((below == TILE_SOLID || below == TILE_PLATFORM ||
-           below == TILE_BELT_RIGHT || below == TILE_BELT_LEFT ||
-           is_crumbling_tile(below)) &&
-          grid[r - 1][fallback_col] == TILE_EMPTY) {
+      if (is_floor_support(below) && grid[r - 1][fallback_col] == TILE_EMPTY) {
         fallback_row = r - 1;
         break;
       }
@@ -1717,7 +1733,9 @@ int parse_enemy_token(char c) {
     return 3;
   if (c == 's' || c == 'S' || c == 'g' || c == 'G')
     return 4;
-  if (c == 'w' || c == 'B')
+  if (c == 'w' || c == 'W')
+    return 11; // Orb Boss token
+  if (c == 'B')
     return 5;
   if (c == 'f')
     return 6;
@@ -1737,13 +1755,11 @@ int parse_enemy_token(char c) {
 void spawn_map_enemies(char **grid, int level_columns, int level_rows,
                        float enemy_floats[][7], int enemy_ints[][10],
                        int max_enemies, const float enemy_type_settings[][14],
-                       int enemy_type_count, int stage, int tile_size,
+                       int enemy_type_count, int /*stage*/, int tile_size,
                        unsigned int &rng_state) {
   const int CFG_HEIGHT = 1;
   const char TILE_EMPTY = '.';
   float tile_size_f = static_cast<float>(tile_size);
-  (void)
-      stage; // kept in the signature; roster counts come from fill_stage_quota
 
   for (int row = 0; row < level_rows; row++) {
     for (int col = 0; col < level_columns; col++) {
@@ -1831,8 +1847,7 @@ void update_level_spawning(int stage, int quota[], int &spawn_cooldown,
   const int STAGE_LEVELX = 4, MAX_SURGE = 8, SURGE_EVERY = 3;
   const int SPAWN_GAP_TICKS = 90, SPAWN_ATTEMPTS = 24;
   const int EDGE_COL_GAP = 2;
-  const char TILE_EMPTY = '.', TILE_SOLID = '#', TILE_PLATFORM = '=';
-  const char TILE_BELT_RIGHT = '>', TILE_BELT_LEFT = '<';
+  const char TILE_EMPTY = '.';
 
   int remaining = 0;
   for (int t = 0; t < enemy_type_count; t++)
@@ -1882,9 +1897,7 @@ void update_level_spawning(int stage, int quota[], int &spawn_cooldown,
     int col = random_int(rng_state, EDGE_COL_GAP, max_col);
     for (int row = 1; row < level_rows - 1; row++) {
       char below = tile_at(grid, level_columns, level_rows, row + 1, col);
-      if ((below == TILE_SOLID || below == TILE_PLATFORM ||
-           below == TILE_BELT_RIGHT || below == TILE_BELT_LEFT ||
-           is_crumbling_tile(below)) &&
+      if (is_floor_support(below) &&
           tile_at(grid, level_columns, level_rows, row, col) == TILE_EMPTY) {
         spawn_col = col;
         spawn_row = row;
@@ -2173,6 +2186,26 @@ void update_vine(float player_motion[8], int player_stats[28], char **grid,
   }
 }
 
+int player_center_col(const float player_motion[8], const int player_stats[28],
+                      int level_columns, float tile_size_f) {
+  const int PLAYER_POS_X = 0, STAT_WIDTH = 0;
+  return clamp_int(
+      static_cast<int>((player_motion[PLAYER_POS_X] +
+                        static_cast<float>(player_stats[STAT_WIDTH]) / 2.0f) /
+                       tile_size_f),
+      0, level_columns - 1);
+}
+
+int player_center_row(const float player_motion[8], const int player_stats[28],
+                      int level_rows, float tile_size_f) {
+  const int PLAYER_POS_Y = 1, STAT_HEIGHT = 1;
+  return clamp_int(
+      static_cast<int>((player_motion[PLAYER_POS_Y] +
+                        static_cast<float>(player_stats[STAT_HEIGHT]) / 2.0f) /
+                       tile_size_f),
+      0, level_rows - 1);
+}
+
 void grab_vine(float player_motion[8], int player_stats[28], char **grid,
                int level_columns, int level_rows, int electric_timer,
                int tile_size, bool up) {
@@ -2188,16 +2221,10 @@ void grab_vine(float player_motion[8], int player_stats[28], char **grid,
     return;
 
   float tile_size_f = static_cast<float>(tile_size);
-  int col = clamp_int(
-      static_cast<int>((player_motion[PLAYER_POS_X] +
-                        static_cast<float>(player_stats[STAT_WIDTH]) / 2.0f) /
-                       tile_size_f),
-      0, level_columns - 1);
-  int row = clamp_int(
-      static_cast<int>((player_motion[PLAYER_POS_Y] +
-                        static_cast<float>(player_stats[STAT_HEIGHT]) / 2.0f) /
-                       tile_size_f),
-      0, level_rows - 1);
+  int col = player_center_col(player_motion, player_stats, level_columns,
+                              tile_size_f);
+  int row =
+      player_center_row(player_motion, player_stats, level_rows, tile_size_f);
 
   bool found = false;
   int top_row = row, bottom_row = row;
@@ -2288,16 +2315,10 @@ void update_player(float player_motion[8], int player_stats[28], char **grid,
   }
 
   float tile_size_f = static_cast<float>(tile_size);
-  int center_col = clamp_int(
-      static_cast<int>((player_motion[PLAYER_POS_X] +
-                        static_cast<float>(player_stats[STAT_WIDTH]) / 2.0f) /
-                       tile_size_f),
-      0, level_columns - 1);
-  int center_row = clamp_int(
-      static_cast<int>((player_motion[PLAYER_POS_Y] +
-                        static_cast<float>(player_stats[STAT_HEIGHT]) / 2.0f) /
-                       tile_size_f),
-      0, level_rows - 1);
+  int center_col = player_center_col(player_motion, player_stats, level_columns,
+                                     tile_size_f);
+  int center_row =
+      player_center_row(player_motion, player_stats, level_rows, tile_size_f);
   int lower_row = clamp_int(
       static_cast<int>((player_motion[PLAYER_POS_Y] +
                         static_cast<float>(player_stats[STAT_HEIGHT]) -
@@ -2423,16 +2444,10 @@ void update_player(float player_motion[8], int player_stats[28], char **grid,
                 electric_timer, tile_size, player_motion[PLAYER_VEL_Y],
                 drop_through);
 
-  center_col = clamp_int(
-      static_cast<int>((player_motion[PLAYER_POS_X] +
-                        static_cast<float>(player_stats[STAT_WIDTH]) / 2.0f) /
-                       tile_size_f),
-      0, level_columns - 1);
-  center_row = clamp_int(
-      static_cast<int>((player_motion[PLAYER_POS_Y] +
-                        static_cast<float>(player_stats[STAT_HEIGHT]) / 2.0f) /
-                       tile_size_f),
-      0, level_rows - 1);
+  center_col = player_center_col(player_motion, player_stats, level_columns,
+                                 tile_size_f);
+  center_row =
+      player_center_row(player_motion, player_stats, level_rows, tile_size_f);
   middle = tile_at(grid, level_columns, level_rows, center_row, center_col);
 
   float push = 0.0f;
@@ -2660,6 +2675,7 @@ void damage_enemy(float enemy_floats[][7], int enemy_ints[][10],
   const int ENEMY_SKELETON = 14;
   const int ENEMY_STATE = 5, ENEMY_TIMER = 6, ENEMY_SCORED = 8;
   const int ENEMY_STATE_DEAD = 4, ENEMY_SCORED_DONE = 2;
+  const int ENEMY_CRAWLER = 0;
   const int STAT_ON_GROUND = 4, GAME_SCORE = 3, GAME_LEVEL_TICKS = 6;
   const int EFFECT_EXPLOSION = 0, PICKUP_KIND_AMMO = 0;
   const int PICKUP_KIND_DOUBLE_JUMP = 2, PICKUP_KIND_REWIND = 3;
@@ -2724,7 +2740,7 @@ void damage_enemy(float enemy_floats[][7], int enemy_ints[][10],
                    enemy_floats[index][ENEMY_Y] +
                        enemy_floats[index][ENEMY_HEIGHT] / 2.0f,
                    ENEMY_DEATH_FX_TICKS);
-      if (type == 0 &&
+      if (type == ENEMY_CRAWLER &&
           random_int(rng_state, 0, PERCENT_BASE - 1) < AMMO_DROP_PERCENT) {
         spawn_pickup(pickup_floats, pickup_ints, max_pickups, PICKUP_KIND_AMMO,
                      enemy_floats[index][ENEMY_X], enemy_floats[index][ENEMY_Y],
@@ -2794,7 +2810,6 @@ void enemy_gravity(float enemy_floats[][7], int enemy_ints[][10], int i,
                    int electric_timer, int tile_size) {
   const int ENEMY_X = 0, ENEMY_Y = 1, ENEMY_VEL_Y = 3;
   const int ENEMY_WIDTH = 4, ENEMY_HEIGHT = 5, ENEMY_GROUNDED = 7;
-  const char TILE_PLATFORM = '=';
   const float GRAVITY = 1.0f, TERMINAL_FALL_SPEED = 20.0f;
   const float ENEMY_FOOT_INSET = 3.0f, COLLISION_EPS = 0.01f;
 
@@ -2819,10 +2834,8 @@ void enemy_gravity(float enemy_floats[][7], int enemy_ints[][10], int i,
                           enemy_floats[i][ENEMY_WIDTH] - ENEMY_FOOT_INSET) /
                          tile_size_f);
     for (int col = left; col <= right; col++) {
-      char c = tile_at(grid, level_columns, level_rows, row, col);
-      bool floor_here = tile_solid(grid, level_columns, level_rows, row, col,
-                                   electric_timer) ||
-                        c == TILE_PLATFORM;
+      bool floor_here = is_floor_tile(grid, level_columns, level_rows, row, col,
+                                      electric_timer);
       if (floor_here &&
           old_bottom <= static_cast<float>(row * tile_size) + COLLISION_EPS) {
         enemy_floats[i][ENEMY_Y] =
@@ -2841,7 +2854,7 @@ void enemy_move_x(float enemy_floats[][7], int enemy_ints[][10], int i,
   const int ENEMY_X = 0, ENEMY_Y = 1, ENEMY_VEL_X = 2;
   const int ENEMY_WIDTH = 4, ENEMY_HEIGHT = 5;
   const int ENEMY_KIND = 1, ENEMY_DIRECTION = 4, ENEMY_GROUNDED = 7;
-  const char TILE_PLATFORM = '=';
+  const int ENEMY_CRAWLER = 0, ENEMY_LEOPARD = 3;
   const float ENEMY_WALL_PROBE = 2.0f, ENEMY_EDGE_PIXEL = 1.0f;
   const float GROUND_PROBE = 2.0f;
 
@@ -2866,7 +2879,8 @@ void enemy_move_x(float enemy_floats[][7], int enemy_ints[][10], int i,
   enemy_floats[i][ENEMY_X] = next_x;
 
   int type = enemy_ints[i][ENEMY_KIND];
-  if (enemy_ints[i][ENEMY_GROUNDED] && (type == 0 || type == 3)) {
+  if (enemy_ints[i][ENEMY_GROUNDED] &&
+      (type == ENEMY_CRAWLER || type == ENEMY_LEOPARD)) {
     int below_col =
         enemy_floats[i][ENEMY_VEL_X] > 0.0f
             ? static_cast<int>(
@@ -2877,10 +2891,8 @@ void enemy_move_x(float enemy_floats[][7], int enemy_ints[][10], int i,
         static_cast<int>((enemy_floats[i][ENEMY_Y] +
                           enemy_floats[i][ENEMY_HEIGHT] + GROUND_PROBE) /
                          tile_size_f);
-    char c = tile_at(grid, level_columns, level_rows, below_row, below_col);
-    bool floor_here = tile_solid(grid, level_columns, level_rows, below_row,
-                                 below_col, electric_timer) ||
-                      c == TILE_PLATFORM;
+    bool floor_here = is_floor_tile(grid, level_columns, level_rows, below_row,
+                                    below_col, electric_timer);
     if (!floor_here) {
       enemy_ints[i][ENEMY_DIRECTION] = -enemy_ints[i][ENEMY_DIRECTION];
       enemy_floats[i][ENEMY_VEL_X] = -enemy_floats[i][ENEMY_VEL_X];
@@ -2891,6 +2903,10 @@ void enemy_move_x(float enemy_floats[][7], int enemy_ints[][10], int i,
       clamp_float(enemy_floats[i][ENEMY_X], 0.0f,
                   static_cast<float>(level_columns * tile_size) -
                       enemy_floats[i][ENEMY_WIDTH]);
+}
+
+int face_target(float center_x, float target_x) {
+  return target_x < center_x ? -1 : 1;
 }
 
 void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
@@ -2954,7 +2970,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
       enemy_ints[i][ENEMY_TIMER]--;
       if (enemy_ints[i][ENEMY_TIMER] <= 0 &&
           fabs(target_x - center_x) < cfg[CFG_PARAM_4]) {
-        enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+        enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
         enemy_floats[i][ENEMY_VEL_X] =
             static_cast<float>(enemy_ints[i][ENEMY_DIRECTION]) *
             cfg[CFG_PARAM_1];
@@ -2966,7 +2982,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
                  electric_timer, tile_size);
   } else if (type == 2) {
     enemy_ints[i][ENEMY_TIMER]++;
-    enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+    enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
     enemy_floats[i][ENEMY_VEL_X] =
         static_cast<float>(enemy_ints[i][ENEMY_DIRECTION]) * cfg[CFG_PARAM_1];
     float drift = 0.0f;
@@ -2998,7 +3014,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
                    electric_timer, tile_size);
       if (fabs(target_x - center_x) < cfg[CFG_PARAM_2] &&
           fabs(target_y - center_y) < cfg[CFG_PARAM_3]) {
-        enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+        enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
         enemy_floats[i][ENEMY_VEL_X] =
             static_cast<float>(enemy_ints[i][ENEMY_DIRECTION]) *
             cfg[CFG_PARAM_1];
@@ -3022,7 +3038,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
   } else if (type == 4) {
     enemy_gravity(enemy_floats, enemy_ints, i, grid, level_columns, level_rows,
                   electric_timer, tile_size);
-    enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+    enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
     if (enemy_ints[i][ENEMY_TIMER] > 0)
       enemy_ints[i][ENEMY_TIMER]--;
     if (enemy_ints[i][ENEMY_TIMER] <= 0 &&
@@ -3040,7 +3056,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
     if (enemy_ints[i][ENEMY_STATE] == 0) {
       if (dist < cfg[CFG_PARAM_3] &&
           fabs(target_y - center_y) < cfg[CFG_PARAM_4]) {
-        enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+        enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
         if (dist < cfg[CFG_PARAM_5]) {
           enemy_floats[i][ENEMY_VEL_X] = 0.0f;
           enemy_ints[i][ENEMY_STATE] = 1;
@@ -3083,7 +3099,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
     if (enemy_ints[i][ENEMY_STATE] == 0) {
       enemy_ints[i][ENEMY_TIMER]--;
       if (enemy_ints[i][ENEMY_TIMER] <= 0) {
-        enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+        enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
         enemy_floats[i][ENEMY_VEL_Y] = -cfg[CFG_PARAM_1];
         enemy_floats[i][ENEMY_VEL_X] =
             static_cast<float>(enemy_ints[i][ENEMY_DIRECTION]) *
@@ -3113,7 +3129,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
                   electric_timer, tile_size);
     float gap = fabs(target_x - center_x);
     if (enemy_ints[i][ENEMY_STATE] == 0) {
-      enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+      enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
       enemy_floats[i][ENEMY_VEL_X] =
           static_cast<float>(enemy_ints[i][ENEMY_DIRECTION]) *
           cfg[CFG_WALK_SPEED];
@@ -3128,7 +3144,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
       enemy_floats[i][ENEMY_VEL_X] = 0.0f;
       enemy_ints[i][ENEMY_TIMER]--;
       if (enemy_ints[i][ENEMY_TIMER] <= 0) {
-        enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+        enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
         enemy_floats[i][ENEMY_VEL_X] =
             static_cast<float>(enemy_ints[i][ENEMY_DIRECTION]) *
             cfg[CFG_PARAM_2];
@@ -3159,7 +3175,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
       enemy_ints[i][ENEMY_TIMER]--;
       if (enemy_ints[i][ENEMY_TIMER] <= 0 &&
           fabs(target_x - center_x) < cfg[CFG_PARAM_3]) {
-        enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+        enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
         enemy_floats[i][ENEMY_VEL_X] =
             static_cast<float>(enemy_ints[i][ENEMY_DIRECTION]) *
             cfg[CFG_WALK_SPEED];
@@ -3191,7 +3207,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
     // PROJECTILE LEAPER: leaps at the player and spits a bolt on takeoff
     enemy_gravity(enemy_floats, enemy_ints, i, grid, level_columns, level_rows,
                   electric_timer, tile_size);
-    enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+    enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
     if (enemy_ints[i][ENEMY_GROUNDED]) {
       enemy_floats[i][ENEMY_VEL_X] = 0.0f;
       enemy_ints[i][ENEMY_TIMER]--;
@@ -3237,7 +3253,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
         clamp_float(enemy_floats[i][ENEMY_Y], 0.0f,
                     static_cast<float>(level_rows * tile_size) -
                         enemy_floats[i][ENEMY_HEIGHT]);
-    enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+    enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
 
     if (enemy_ints[i][ENEMY_TIMER] <= 0) {
       enemy_ints[i][ENEMY_STATE] = 1;
@@ -3262,7 +3278,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
     // goes on (geometric ramp) and lobs homing rockets between strides.
     enemy_gravity(enemy_floats, enemy_ints, i, grid, level_columns, level_rows,
                   electric_timer, tile_size);
-    enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+    enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
     float ramp = 1.0f + TANK_RAMP_PER_CYCLE *
                             static_cast<float>(enemy_ints[i][ENEMY_STATE]);
     enemy_floats[i][ENEMY_VEL_X] =
@@ -3285,7 +3301,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
     // BOSS HUMANOID: walks the player down and covers the gap with a stomp
     enemy_gravity(enemy_floats, enemy_ints, i, grid, level_columns, level_rows,
                   electric_timer, tile_size);
-    enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+    enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
     if (enemy_ints[i][ENEMY_GROUNDED]) {
       enemy_ints[i][ENEMY_STATE] = 0;
       enemy_floats[i][ENEMY_VEL_X] =
@@ -3306,7 +3322,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
     // releases its minion wave instead - the last phase of the boss chain.
     enemy_gravity(enemy_floats, enemy_ints, i, grid, level_columns, level_rows,
                   electric_timer, tile_size);
-    enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+    enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
     enemy_floats[i][ENEMY_VEL_X] =
         static_cast<float>(enemy_ints[i][ENEMY_DIRECTION]) *
         cfg[CFG_WALK_SPEED];
@@ -3329,7 +3345,7 @@ void update_single_enemy(float enemy_floats[][7], int enemy_ints[][10], int i,
     // MINION: cheap, quick, and keeps hopping while it closes the distance
     enemy_gravity(enemy_floats, enemy_ints, i, grid, level_columns, level_rows,
                   electric_timer, tile_size);
-    enemy_ints[i][ENEMY_DIRECTION] = target_x < center_x ? -1 : 1;
+    enemy_ints[i][ENEMY_DIRECTION] = face_target(center_x, target_x);
     enemy_floats[i][ENEMY_VEL_X] =
         static_cast<float>(enemy_ints[i][ENEMY_DIRECTION]) *
         cfg[CFG_WALK_SPEED];
@@ -3705,14 +3721,17 @@ void cut_vines(const float player_motion[8], int player_stats[28], char **grid,
   for (int row = top_row; row <= bottom_row; row++) {
     for (int col = first_col; col <= last_col; col++) {
       if (is_vine_tile(tile_at(grid, level_columns, level_rows, row, col))) {
+        // Never clear the vine the player is currently swinging on: update_vine
+        // re-checks is_vine_tile(anchor...) each tick and would drop the
+        // pendulum, and the vine would vanish while Hart hangs on nothing.
+        if (player_stats[STAT_ON_VINE] &&
+            player_stats[STAT_VINE_COLUMN] == col) {
+          continue;
+        }
         grid[row][col] = TILE_EMPTY;
         int index = row * level_columns + col;
         tile_timer[index] = VINE_REGROW_TICKS;
         tile_state[index] = 1;
-        if (player_stats[STAT_ON_VINE] &&
-            player_stats[STAT_VINE_COLUMN] == col) {
-          player_stats[STAT_ON_VINE] = 0;
-        }
       }
     }
   }
@@ -3949,7 +3968,7 @@ void update_stage_tiles(char **grid, int level_columns, int level_rows,
   for (int row = 0; row < level_rows; row++) {
     for (int col = 0; col < level_columns; col++) {
       int index = row * level_columns + col;
-      char c = grid[row][col];
+      char c = tile_at(grid, level_columns, level_rows, row, col);
       if (is_crumbling_tile(c) || tile_state[index] == 2) {
         if (tile_state[index] == 1) {
           tile_timer[index]--;
@@ -4034,7 +4053,7 @@ void update_trap_tiles(char **grid, int level_columns, int level_rows,
 
   for (int row = 0; row < level_rows; row++) {
     for (int col = 0; col < level_columns; col++) {
-      if (grid[row][col] != TILE_TRAP)
+      if (tile_at(grid, level_columns, level_rows, row, col) != TILE_TRAP)
         continue;
       int index = row * level_columns + col;
       if (tile_state[index] != TRAP_ARMED)
@@ -4210,8 +4229,8 @@ int tile_atlas_index(char c, int electric_timer) {
   if (c == TILE_WATERFALL)
     return CELL_WATERFALL;
   if (c == TILE_ELECTRIC) {
-    bool on = (electric_timer / 60) % 5 < 3;
-    return on ? CELL_ELECTRIC_ON : CELL_ELECTRIC_OFF;
+    return is_electric_on(electric_timer) ? CELL_ELECTRIC_ON
+                                          : CELL_ELECTRIC_OFF;
   }
   if (c == TILE_TRAP)
     return CELL_TRAP;
@@ -4246,7 +4265,7 @@ void draw_tiles(RenderWindow &window, Sprite &sprite, Texture textures[],
       if (col < 0 || col >= level_columns)
         continue;
 
-      char c = grid[row][col];
+      char c = tile_at(grid, level_columns, level_rows, row, col);
       if (c == '.' || c == 'P')
         continue;
 
@@ -4521,19 +4540,25 @@ void draw_world_entities(
   }
 
   // 6. LASER WHIP ATTACK OVERLAY (weapon_whip.png)
+  // Drawn EXACTLY on the hitbox used by the whip in update_shots/fire_whip:
+  // same origin (+WHIP_Y_OFFSET), same WHIP_RANGE width, same trimmed height,
+  // same camera offset, so it no longer swings over empty space.
   if (player_stats[17] > 0 && TEX_WEAPON_WHIP < max_textures) {
-    float progress = 1.0f - static_cast<float>(player_stats[17]) / 10.0f;
-    float whip_w = 60.0f + 60.0f * clamp_float(progress * 1.6f, 0.25f, 1.0f);
-    float whip_h = 26.0f;
-    float whip_x =
-        player_stats[2] > 0
-            ? player_motion[0] + static_cast<float>(player_stats[0]) - cam_x
-            : player_motion[0] - whip_w - cam_x;
-    float whip_y =
-        player_motion[1] + static_cast<float>(player_stats[1]) * 0.32f;
+    const int WHIP_RANGE = 120, WHIP_Y_OFFSET = 10, WHIP_HEIGHT_TRIM = 20;
+    const int STAT_FACING = 2, STAT_WIDTH = 0, STAT_HEIGHT = 1;
+    float range_f = static_cast<float>(WHIP_RANGE);
+    float whip_w = range_f;
+    float whip_h = static_cast<float>(player_stats[STAT_HEIGHT]) -
+                   static_cast<float>(WHIP_HEIGHT_TRIM);
+    float whip_x = player_stats[STAT_FACING] > 0
+                       ? player_motion[0] +
+                             static_cast<float>(player_stats[STAT_WIDTH]) -
+                             cam_x
+                       : player_motion[0] - range_f - cam_x;
+    float whip_y = player_motion[1] + static_cast<float>(WHIP_Y_OFFSET);
 
     draw_entity_tex(window, sprite, textures[TEX_WEAPON_WHIP], whip_x, whip_y,
-                    whip_w, whip_h, player_stats[2] < 0);
+                    whip_w, whip_h, player_stats[STAT_FACING] < 0);
   }
 }
 
@@ -4578,17 +4603,20 @@ int stage_objective_chars(int stage) {
 void reset_entities(int enemy_ints[][10], int max_enemies, int shot_ints[][4],
                     int max_shots, int effect_ints[][4], int max_effects,
                     int pickup_ints[][2], int max_pickups) {
+  const int ENEMY_ACTIVE = 0, ENEMY_HEALTH = 2;
+  const int ENEMY_SCORED = 8, ENEMY_SCORED_DONE = 2;
+  const int SHOT_ACTIVE = 0, EFFECT_ACTIVE = 0, PICKUP_ACTIVE = 0;
   for (int i = 0; i < max_enemies; i++) {
-    enemy_ints[i][0] = 0;
-    enemy_ints[i][2] = 0;
-    enemy_ints[i][8] = 2;
+    enemy_ints[i][ENEMY_ACTIVE] = 0;
+    enemy_ints[i][ENEMY_HEALTH] = 0;
+    enemy_ints[i][ENEMY_SCORED] = ENEMY_SCORED_DONE;
   }
   for (int i = 0; i < max_shots; i++)
-    shot_ints[i][0] = 0;
+    shot_ints[i][SHOT_ACTIVE] = 0;
   for (int i = 0; i < max_effects; i++)
-    effect_ints[i][0] = 0;
+    effect_ints[i][EFFECT_ACTIVE] = 0;
   for (int i = 0; i < max_pickups; i++)
-    pickup_ints[i][0] = 0;
+    pickup_ints[i][PICKUP_ACTIVE] = 0;
 }
 
 void reset_kill_history(int kill_tick_history[][32], int kill_history_next[],
@@ -4624,6 +4652,22 @@ bool prepare_stage(int new_stage, int game_info[], float player_motion[8],
   spawn_map_enemies(grid, level_columns, level_rows, enemy_floats, enemy_ints,
                     max_enemies, enemy_type_settings, enemy_type_count,
                     new_stage, tile_size, rng_state);
+
+  // LEVEL X FINAL BOSS: place one Metal Tank.  Killing it transforms it in
+  // place into the horizontal boss and then the skeleton (see damage_enemy);
+  // nothing else in Level X spawns this type, so the chain always runs.
+  {
+    const int STAGE_LEVELX = 4, ENEMY_METAL_TANK = 12, CFG_HEIGHT = 1;
+    const int BOSS_EDGE_GAP = 4, BOSS_FLOOR_GAP = 2;
+    if (new_stage == STAGE_LEVELX && enemy_type_count > ENEMY_METAL_TANK) {
+      float tile_f = static_cast<float>(tile_size);
+      float bx = static_cast<float>(level_columns - BOSS_EDGE_GAP) * tile_f;
+      float by = static_cast<float>(level_rows - BOSS_FLOOR_GAP) * tile_f -
+                 enemy_type_settings[ENEMY_METAL_TANK][CFG_HEIGHT];
+      spawn_enemy(enemy_floats, enemy_ints, max_enemies, enemy_type_settings,
+                  enemy_type_count, ENEMY_METAL_TANK, bx, by, rng_state);
+    }
+  }
 
   game_info[1] = new_stage;
   game_info[6] = 0;
@@ -4678,122 +4722,61 @@ bool load_game_assets(Texture textures[], int texture_count, Font &font,
   const char FONT_PATH[] = "assets/fonts/PressStart2P-Regular.ttf";
 
   const char *primary_tex[ASSET_TEX_COUNT] = {
-      "assets/backgrounds/level1.png",                // 0
-      "assets/backgrounds/level2.png",                // 1
-      "assets/backgrounds/level3.png",                // 2
-      "assets/backgrounds/levelx.png",                // 3
-      "assets/backgrounds/menu.png",                  // 4
-      "assets/tiles/level1.png",                      // 5
-      "assets/tiles/level2.png",                      // 6
-      "assets/tiles/level3.png",                      // 7
-      "assets/tiles/levelx.png",                      // 8
-      "assets/tiles/block1.png",                      // 9
-      "assets/sprites/enemies/spiked_crawler.png",    // 10  ENEMY_CRAWLER
-      "assets/sprites/enemies/blue_jumper.png",       // 11  ENEMY_JUMPER
-      "assets/sprites/enemies/flying_insect.png",     // 12  ENEMY_INSECT
-      "assets/sprites/enemies/leopard.png",           // 13  ENEMY_LEOPARD
-      "assets/sprites/enemies/green_shooter.png",     // 14  ENEMY_SHOOTER
-      "assets/sprites/enemies/tribal_warrior.png",    // 15  ENEMY_TRIBAL
-      "assets/sprites/enemies/leaping_fish.png",      // 16  ENEMY_FISH
-      "assets/sprites/enemies/brute.png",             // 17  ENEMY_BRUTE
-      "assets/sprites/enemies/jack.png",              // 18  ENEMY_JACK
-      "assets/sprites/enemies/sewer_rat.png",         // 19  ENEMY_SEWER_RAT
-      "assets/sprites/enemies/projectile_leaper.png", // 20  ENEMY_LEAPER
-      "assets/sprites/enemies/orb_boss.png",          // 21  ENEMY_ORB_BOSS
-      "assets/sprites/bosses/metal_tank.png",         // 22  ENEMY_METAL_TANK
-      "assets/sprites/bosses/boss_humanoid.png",      // 23  ENEMY_HUMANOID
-      "assets/sprites/bosses/skeleton.png",           // 24  ENEMY_SKELETON
-      "assets/sprites/bosses/minion.png",             // 25  ENEMY_MINION
-      "assets/sprites/player/hart_sprite.png",        // 26
-      "assets/sprites/player/hart_portrait.png",      // 27
-      "assets/sprites/fx/bullet.png",                 // 28
-      "assets/sprites/fx/enemy_bolt.png",             // 29
-      "assets/sprites/fx/fireball.png",               // 30
-      "assets/sprites/fx/slime.png",                  // 31
-      "assets/sprites/fx/orb.png",                    // 32
-      "assets/sprites/fx/rocket.png",                 // 33
-      "assets/sprites/fx/muzzle.png",                 // 34
-      "assets/sprites/fx/explosion_0.png",            // 35
-      "assets/sprites/fx/explosion_1.png",            // 36
-      "assets/sprites/fx/explosion_2.png",            // 37
-      "assets/sprites/fx/explosion_3.png",            // 38
-      "assets/sprites/items/ammo.png",                // 39
-      "assets/sprites/items/health.png",              // 40
-      "assets/sprites/items/double_jump.png",         // 41
-      "assets/sprites/items/rewind_token.png",        // 42
-      "assets/sprites/items/time_dilation.png",       // 43
-      "assets/sprites/ui/weapon_whip.png",            // 44
-      "assets/sprites/ui/weapon_magnum.png",          // 45
-      "assets/sprites/ui/weapon_grenade.png"          // 46
-  };
-
-  // Every slot that has a second chance at loading; nullptr means "this asset
-  // has no substitute", which is still reported so a missing file is never
-  // silent.  The substitute is chosen to be the nearest art of the same kind.
-  const char *secondary_tex[ASSET_TEX_COUNT] = {
-      "assets/backgrounds/level2-misc.png",        // 0
-      "assets/backgrounds/level1.png",             // 1
-      "assets/backgrounds/level1.png",             // 2
-      "assets/backgrounds/level3.png",             // 3
-      "assets/backgrounds/level1.png",             // 4
-      "assets/tiles/block1.png",                   // 5
-      "assets/tiles/level1.png",                   // 6
-      "assets/tiles/level1.png",                   // 7
-      "assets/tiles/level3.png",                   // 8
-      "assets/tiles/level1.png",                   // 9
-      "assets/sprites/enemies/sewer_rat.png",      // 10
-      "assets/sprites/enemies/spiked_crawler.png", // 11
-      "assets/sprites/enemies/blue_jumper.png",    // 12
-      "assets/sprites/enemies/spiked_crawler.png", // 13
-      "assets/sprites/enemies/green_shooter.png",  // 14
-      "assets/sprites/enemies/leopard.png",        // 15
-      "assets/sprites/enemies/leaping_fish.png",   // 16
-      "assets/sprites/enemies/tribal_warrior.png", // 17
-      "assets/sprites/enemies/brute.png",          // 18
-      "assets/sprites/enemies/sewer_rat.png",      // 19
-      "assets/sprites/enemies/jack.png",           // 20
-      "assets/sprites/enemies/spiked_crawler.png", // 21
-      "assets/sprites/bosses/boss_humanoid.png",   // 22
-      "assets/sprites/bosses/metal_tank.png",      // 23
-      "assets/sprites/bosses/boss_humanoid.png",   // 24
-      "assets/sprites/enemies/spiked_crawler.png", // 25
-      "assets/sprites/player/hart_portrait.png",   // 26
-      "assets/sprites/enemies/tribal_warrior.png", // 27
-      "assets/sprites/fx/orb.png",                 // 28
-      "assets/sprites/fx/orb.png",                 // 29
-      "assets/sprites/fx/orb.png",                 // 30
-      "assets/sprites/fx/fireball.png",            // 31
-      "assets/sprites/fx/slime.png",               // 32
-      "assets/sprites/fx/orb.png",                 // 33
-      "assets/sprites/fx/explosion_0.png",         // 34
-      "assets/sprites/fx/explosion_0.png",         // 35
-      "assets/sprites/fx/explosion_0.png",         // 36
-      "assets/sprites/fx/explosion_1.png",         // 37
-      "assets/sprites/fx/explosion_2.png",         // 38
-      "assets/sprites/items/health.png",           // 39
-      "assets/sprites/items/ammo.png",             // 40
-      "assets/sprites/items/health.png",           // 41
-      "assets/sprites/items/double_jump.png",      // 42
-      "assets/sprites/items/rewind_token.png",     // 43
-      "assets/sprites/ui/weapon_magnum.png",       // 44
-      "assets/sprites/ui/weapon_whip.png",         // 45
-      "assets/sprites/ui/weapon_magnum.png"        // 46
-  };
+      "assets/backgrounds/level1.png",
+      "assets/backgrounds/level2.png",
+      "assets/backgrounds/level3.png",
+      "assets/backgrounds/levelx.png",
+      "assets/backgrounds/menu.png",
+      "assets/tiles/level1.png",
+      "assets/tiles/level2.png",
+      "assets/tiles/level3.png",
+      "assets/tiles/levelx.png",
+      "assets/tiles/block1.png",
+      "assets/sprites/enemies/spiked_crawler.png",
+      "assets/sprites/enemies/blue_jumper.png",
+      "assets/sprites/enemies/flying_insect.png",
+      "assets/sprites/enemies/leopard.png",
+      "assets/sprites/enemies/green_shooter.png",
+      "assets/sprites/enemies/tribal_warrior.png",
+      "assets/sprites/enemies/leaping_fish.png",
+      "assets/sprites/enemies/brute.png",
+      "assets/sprites/enemies/jack.png",
+      "assets/sprites/enemies/sewer_rat.png",
+      "assets/sprites/enemies/projectile_leaper.png",
+      "assets/sprites/enemies/orb_boss.png",
+      "assets/sprites/bosses/metal_tank.png",
+      "assets/sprites/bosses/boss_humanoid.png",
+      "assets/sprites/bosses/skeleton.png",
+      "assets/sprites/bosses/minion.png",
+      "assets/sprites/player/hart_sprite.png",
+      "assets/sprites/player/hart_portrait.png",
+      "assets/sprites/fx/bullet.png",
+      "assets/sprites/fx/enemy_bolt.png",
+      "assets/sprites/fx/fireball.png",
+      "assets/sprites/fx/slime.png",
+      "assets/sprites/fx/orb.png",
+      "assets/sprites/fx/rocket.png",
+      "assets/sprites/fx/muzzle.png",
+      "assets/sprites/fx/explosion_0.png",
+      "assets/sprites/fx/explosion_1.png",
+      "assets/sprites/fx/explosion_2.png",
+      "assets/sprites/fx/explosion_3.png",
+      "assets/sprites/items/ammo.png",
+      "assets/sprites/items/health.png",
+      "assets/sprites/items/double_jump.png",
+      "assets/sprites/items/rewind_token.png",
+      "assets/sprites/items/time_dilation.png",
+      "assets/sprites/ui/weapon_whip.png",
+      "assets/sprites/ui/weapon_magnum.png",
+      "assets/sprites/ui/weapon_grenade.png"};
 
   int tex_limit =
-      texture_count < ASSET_TEX_COUNT ? texture_count : ASSET_TEX_COUNT;
+      (texture_count < ASSET_TEX_COUNT) ? texture_count : ASSET_TEX_COUNT;
   for (int i = 0; i < tex_limit; i++) {
-    if (primary_tex[i] == nullptr)
-      continue;
-    if (load_texture_fallback(textures[i], primary_tex[i], secondary_tex[i]))
-      continue;
-    cout << "Error: could not load texture slot " << i << "\n";
-    cout << "  tried: " << primary_tex[i] << "\n";
-    if (secondary_tex[i] != nullptr) {
-      cout << "  then:  " << secondary_tex[i] << "\n";
-    } else {
-      cout << "  (no fallback asset for this slot)\n";
-    }
+    bool loaded = textures[i].loadFromFile(primary_tex[i]);
+    if (!loaded)
+      cout << "Could not load texture at " << i << ": " << primary_tex[i]
+           << "\n";
   }
 
   // The HUD font must come from assets/fonts/ - no system path is used, so
@@ -4812,9 +4795,10 @@ bool load_game_assets(Texture textures[], int texture_count, Font &font,
       "assets/music/menu.wav",      "assets/music/zap.wav"};
 
   audio_enabled = true;
-  int sfx_limit = max_sfx < ASSET_SFX_COUNT ? max_sfx : ASSET_SFX_COUNT;
+  int sfx_limit = (max_sfx < ASSET_SFX_COUNT) ? max_sfx : ASSET_SFX_COUNT;
   for (int i = 0; i < sfx_limit; i++) {
-    if (!sfx_buffers[i].loadFromFile(sfx_paths[i])) {
+    bool loaded = sfx_buffers[i].loadFromFile(sfx_paths[i]);
+    if (!loaded) {
       cout << "Error: could not load sound effect: " << sfx_paths[i] << "\n";
       audio_enabled = false;
     }
@@ -5008,91 +4992,114 @@ void draw_hud_and_overlays(RenderWindow &window, Text &ui_text, bool font_ready,
                            const int game_info[], const int player_stats[28],
                            int message_kind, int screen_w, int screen_h,
                            int ticks_per_sec) {
+  // Smaller pixel-font sizes; nothing off-screen; spacing derived from the
+  // real monospace width (1.0 em) instead of magic gaps.
+  const unsigned int S = 14, SB = 16, SBIG = 24;
+  const float GAP = 8.f, MARGIN = 24.f;
+  const float sw = static_cast<float>(screen_w),
+              sh = static_cast<float>(screen_h);
+  const int STAGE_NAME = 5;
+
   int hp = player_stats[8];
   Color hp_color = hp > 30 ? Color::Green : Color::Red;
+  float hs = static_cast<float>(S);
 
-  draw_text(window, ui_text, font_ready, "HP", 24.f, 20.f, 22, hp_color);
-  float pen_x =
-      draw_number(window, ui_text, font_ready, hp, 66.f, 20.f, 22, hp_color);
-  draw_text(window, ui_text, font_ready, "/", pen_x + 6.f, 20.f, 22, hp_color);
-  draw_number(window, ui_text, font_ready, 100, pen_x + 22.f, 20.f, 22,
+  // HP block: "HP" then number then "/100", each spaced by char size.
+  draw_text(window, ui_text, font_ready, "HP", MARGIN, 20.f, S, hp_color);
+  float pen_x = draw_number(window, ui_text, font_ready, hp,
+                            MARGIN + 2.f * hs + GAP, 20.f, S, hp_color);
+  draw_text(window, ui_text, font_ready, "/", pen_x + GAP, 20.f, S, hp_color);
+  draw_number(window, ui_text, font_ready, 100, pen_x + GAP + hs + GAP, 20.f, S,
               hp_color);
 
-  draw_text(window, ui_text, font_ready, "SCORE",
-            static_cast<float>(screen_w) - 240.f, 20.f, 22, Color::Yellow);
+  // SCORE block, top-right, label then number (no overlap, on-screen).
+  float score_size = hs;
+  float score_label_w = static_cast<float>(STAGE_NAME) * score_size;
+  float score_x = sw - MARGIN - score_label_w - 10.f * score_size - GAP;
+  if (score_x < MARGIN)
+    score_x = MARGIN;
+  draw_text(window, ui_text, font_ready, "SCORE", score_x, 20.f, S,
+            Color::Yellow);
   draw_number(window, ui_text, font_ready, game_info[3],
-              static_cast<float>(screen_w) - 156.f, 20.f, 22, Color::Yellow);
+              score_x + score_label_w + GAP, 20.f, S, Color::Yellow);
 
   const char *weapon_name = "LASER WHIP";
   if (player_stats[11] == 1)
     weapon_name = ".44 MAGNUM";
   else if (player_stats[11] == 2)
     weapon_name = "GRENADE";
-  draw_text(window, ui_text, font_ready, weapon_name, 24.f, 52.f, 20,
+  draw_text(window, ui_text, font_ready, weapon_name, MARGIN, 48.f, S,
             Color::Cyan);
 
-  draw_text(window, ui_text, font_ready, "AMMO", 24.f, 80.f, 18, Color::White);
-  pen_x = draw_number(window, ui_text, font_ready, player_stats[12], 80.f, 80.f,
-                      18, Color::White);
-  draw_text(window, ui_text, font_ready, "/", pen_x + 6.f, 80.f, 18,
+  // AMMO / GRENADES second row, computed spacing.
+  float as = static_cast<float>(SB);
+  draw_text(window, ui_text, font_ready, "AMMO", MARGIN, 78.f, SB,
             Color::White);
-  draw_number(window, ui_text, font_ready, 10, pen_x + 22.f, 80.f, 18,
-              Color::White);
-  draw_text(window, ui_text, font_ready, "GRENADES", 210.f, 80.f, 18,
+  pen_x = draw_number(window, ui_text, font_ready, player_stats[12],
+                      MARGIN + 4.f * as + GAP, 78.f, SB, Color::White);
+  draw_text(window, ui_text, font_ready, "/", pen_x + GAP, 78.f, SB,
             Color::White);
-  draw_number(window, ui_text, font_ready, player_stats[13], 310.f, 80.f, 18,
+  draw_number(window, ui_text, font_ready, 10, pen_x + GAP + as + GAP, 78.f, SB,
               Color::White);
+  float gren_label_x = pen_x + GAP + 3.f * as + 2.f * GAP;
+  draw_text(window, ui_text, font_ready, "GRENADES", gren_label_x, 78.f, SB,
+            Color::White);
+  draw_number(window, ui_text, font_ready, player_stats[13],
+              gren_label_x + 8.f * as + GAP, 78.f, SB, Color::White);
 
-  draw_text(window, ui_text, font_ready, stage_name(game_info[1]), 24.f,
-            static_cast<float>(screen_h) - 36.f, 16, Color::White);
-  draw_text(window, ui_text, font_ready, "TIME",
-            static_cast<float>(screen_w) - 160.f,
-            static_cast<float>(screen_h) - 36.f, 16, Color::White);
+  // Bottom row: stage name left, TIME right.
+  float bs = static_cast<float>(S);
+  float bottom_y = sh - 28.f;
+  draw_text(window, ui_text, font_ready, stage_name(game_info[1]), MARGIN,
+            bottom_y, S, Color::White);
+  float time_w = (4.f + 4.f) * bs; // "TIME" + up to 4 digits
+  float time_x = sw - MARGIN - time_w;
+  draw_text(window, ui_text, font_ready, "TIME", time_x, bottom_y, S,
+            Color::White);
   draw_number(window, ui_text, font_ready, game_info[6] / ticks_per_sec,
-              static_cast<float>(screen_w) - 106.f,
-              static_cast<float>(screen_h) - 36.f, 16, Color::White);
+              time_x + 4.f * bs + GAP, bottom_y, S, Color::White);
 
   if (game_info[10] > 0) {
     if (message_kind == 1)
       draw_text_center(window, ui_text, font_ready, "LEVEL CLEAR", 11, 150.f,
-                       28, Color::Yellow, screen_w);
+                       SB, Color::Yellow, screen_w);
     else
       draw_text_center(window, ui_text, font_ready, stage_name(game_info[1]),
-                       stage_name_chars(game_info[1]), 150.f, 28, Color::Yellow,
+                       stage_name_chars(game_info[1]), 150.f, SB, Color::Yellow,
                        screen_w);
   }
 
   int state = game_info[0];
   if (state == 1) {
     draw_text_center(window, ui_text, font_ready, stage_name(game_info[1]),
-                     stage_name_chars(game_info[1]), 270.f, 36, Color::Yellow,
+                     stage_name_chars(game_info[1]), 270.f, SBIG, Color::Yellow,
                      screen_w);
     draw_text_center(window, ui_text, font_ready, stage_objective(game_info[1]),
-                     stage_objective_chars(game_info[1]), 340.f, 22,
+                     stage_objective_chars(game_info[1]), 340.f, S,
                      Color::White, screen_w);
-    draw_text_center(window, ui_text, font_ready, "GET READY", 9, 410.f, 22,
+    draw_text_center(window, ui_text, font_ready, "GET READY", 9, 410.f, S,
                      Color::Cyan, screen_w);
   } else if (state == 3) {
-    draw_text_center(window, ui_text, font_ready, "LEVEL CLEAR", 11, 300.f, 44,
-                     Color::Yellow, screen_w);
-    draw_text(window, ui_text, font_ready, "SCORE", 480.f, 380.f, 28,
+    draw_text_center(window, ui_text, font_ready, "LEVEL CLEAR", 11, 300.f,
+                     SBIG, Color::Yellow, screen_w);
+    draw_text(window, ui_text, font_ready, "SCORE", sw * 0.5f - 80.f, 380.f, S,
               Color::White);
-    draw_number(window, ui_text, font_ready, game_info[3], 582.f, 380.f, 28,
-                Color::White);
+    draw_number(window, ui_text, font_ready, game_info[3], sw * 0.5f + GAP,
+                380.f, S, Color::White);
   } else if (state == 4) {
-    draw_text_center(window, ui_text, font_ready, "YOU DIED", 8, 300.f, 44,
+    draw_text_center(window, ui_text, font_ready, "YOU DIED", 8, 300.f, SBIG,
                      Color::Red, screen_w);
     draw_text_center(window, ui_text, font_ready, "PRESS SPACE TO RETRY", 20,
-                     390.f, 24, Color::White, screen_w);
+                     390.f, S, Color::White, screen_w);
   } else if (state == 5) {
-    draw_text_center(window, ui_text, font_ready, "VICTORY", 7, 250.f, 48,
+    draw_text_center(window, ui_text, font_ready, "VICTORY", 7, 250.f, SBIG,
                      Color::Yellow, screen_w);
-    draw_text(window, ui_text, font_ready, "FINAL SCORE", 430.f, 340.f, 28,
+    float vs = static_cast<float>(S);
+    float fx = sw * 0.5f - 11.f * vs * 0.5f;
+    draw_text(window, ui_text, font_ready, "FINAL SCORE", fx, 340.f, S,
               Color::White);
-    draw_number(window, ui_text, font_ready, game_info[3], 632.f, 340.f, 28,
-                Color::White);
-    draw_text_center(window, ui_text, font_ready, "PRESS SPACE FOR MENU", 20,
-                     420.f, 22, Color::Cyan, screen_w);
+    draw_number(window, ui_text, font_ready, game_info[3], fx + 11.f * vs + GAP,
+                340.f, S, Color::White);
   }
 }
 
@@ -5110,25 +5117,25 @@ void draw_menu_screen(RenderWindow &window, Sprite &sprite, Texture textures[],
     window.draw(sprite);
   }
   draw_text_center(window, ui_text, font_ready, "VICE: PROJECT DOOM", 18, 90.f,
-                   48, Color::Yellow, screen_w);
+                   24, Color::Yellow, screen_w);
   draw_text_center(window, ui_text, font_ready,
-                   "DETECTIVE QUINN HART VS THE GEL CARTEL", 38, 160.f, 22,
+                   "DETECTIVE QUINN HART VS THE GEL CARTEL", 38, 160.f, 16,
                    Color::Cyan, screen_w);
   draw_text_center(window, ui_text, font_ready,
-                   "ARROWS / WASD  -  MOVE, CLIMB, CROUCH", 37, 250.f, 20,
+                   "ARROWS / WASD  -  MOVE, CLIMB, CROUCH", 37, 250.f, 14,
                    Color::White, screen_w);
-  draw_text_center(window, ui_text, font_ready, "SPACE  -  JUMP", 14, 285.f, 20,
+  draw_text_center(window, ui_text, font_ready, "SPACE  -  JUMP", 14, 285.f, 14,
                    Color::White, screen_w);
   draw_text_center(window, ui_text, font_ready,
                    "J / Z / K / F  -  ATTACK (WHIP / MAGNUM / GRENADE)", 50,
-                   320.f, 20, Color::White, screen_w);
+                   320.f, 14, Color::White, screen_w);
   draw_text_center(window, ui_text, font_ready, "Q / X / TAB  -  SWITCH WEAPON",
-                   29, 355.f, 20, Color::White, screen_w);
+                   29, 355.f, 14, Color::White, screen_w);
   draw_text_center(
       window, ui_text, font_ready,
       "STAGE SELECT: [T] TUTORIAL  [1] LVL1  [2] LVL2  [3] LVL3  [X] LVL X", 67,
-      425.f, 18, Color::Green, screen_w);
+      425.f, 12, Color::Green, screen_w);
   draw_text_center(window, ui_text, font_ready,
                    "PRESS SPACE TO START (TUTORIAL -> LEVEL 1-3 -> LEVEL X)",
-                   55, 620.f, 24, Color::Yellow, screen_w);
+                   55, 620.f, 14, Color::Yellow, screen_w);
 }
