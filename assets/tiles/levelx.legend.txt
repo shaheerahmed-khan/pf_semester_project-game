@@ -11,6 +11,8 @@ index	char	behaviour	meaning
 8	}	current_r	water current pushing right
 9	{	current_l	water current pushing left
 10	W	waterfall	downward water, forces crouch
-11	Z	electric	toggling electric bar
+11	Z	electric	toggling electric bar (on)
 12	T	trap	booby trap tile (spawns Brute)
-13	.	empty	empty cell
+13	F	water	liquid water cell (swim volume, not solid)
+14	X	exit	level exit door
+15	Z_off	electric_off	toggling electric bar (off)
